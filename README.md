@@ -112,7 +112,7 @@ Rows ingested before this feature can be enriched with the idempotent backfill:
 
 ```bash
 npm run backfill:boa              # dry run against DATABASE_URL
-npm run backfill:boa -- --apply   # write changes
+npm run backfill:boa:apply        # write changes (adds --apply for you)
 ```
 
 It only updates names/notes/references and splits the BOA debit into

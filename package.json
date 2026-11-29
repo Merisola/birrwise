@@ -17,7 +17,9 @@
     "db:seed": "tsx prisma/seed.ts",
     "db:seed:local": "prisma generate --schema prisma/schema.sqlite.prisma && tsx prisma/seed.ts",
     "backfill:boa": "tsx scripts/backfill-boa-receipts.ts",
+    "backfill:boa:apply": "tsx scripts/backfill-boa-receipts.ts --apply",
     "cleanup:ext-ref": "tsx scripts/cleanup-duplicate-external-ref.ts",
+    "cleanup:ext-ref:apply": "tsx scripts/cleanup-duplicate-external-ref.ts --apply",
     "postinstall": "prisma generate"
   },
   "dependencies": {
