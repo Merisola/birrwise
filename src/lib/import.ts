@@ -194,6 +194,41 @@ export function detectFileType(headers: string[]): ImportFileType {
 }
 
 /**
+ * Details shared by every CBE template: the fee lines ("Service charge of
+ * ETB 0.50 and VAT(15%) of ETB 0.08 and Disaster Recovery(5%) of 0.03 with
+ * total of ETB 650.61"), the stated balance and the receipt reference.
+ * `amount` is the total debited/credited when the SMS states one, otherwise
+ * the principal plus every fee.
+ */
+function parseCbeDetails(text: string, principal: number) {
+  const fee = (re: RegExp) => {
+    const m = re.exec(text);
+    return m ? Number(m[1].replace(/,/g, '')) : 0;
+  };
+  const charge = fee(/service\s+charge\s+of\s+ETB\s*([\d,]+\.?\d*)/i);
+  const vat = fee(/VAT\s*(?:\([^)]*\))?\s*of\s+ETB\s*([\d,]+\.?\d*)/i);
+  // "Disaster Recovery(5%) of 0.03" — the ETB unit is often missing here.
+  const dr = fee(/Disaster\s+Recovery\s*(?:\([^)]*\))?\s*of\s*(?:ETB\s*)?([\d,]+\.?\d*)/i);
+  const totalMatch = /with\s+total\s+of\s+ETB\s*([\d,]+\.?\d*)/i.exec(text);
+  const amount = totalMatch
+    ? Number(totalMatch[1].replace(/,/g, ''))
+    : Math.round((principal + charge + vat + dr) * 100) / 100;
+  const balanceMatch = /current\s+balance\s+is\s+ETB\s*([\d,]+\.?\d*)/i.exec(text);
+  const availableBalance = balanceMatch
+    ? Number(balanceMatch[1].replace(/,/g, ''))
+    : undefined;
+  const receiptMatch = /mbreciept\.cbe\.com\.et\/([^\s]+)/i.exec(text);
+  // Strip sentence punctuation that may follow the URL in the SMS body.
+  const receipt = receiptMatch?.[1]?.replace(/[.,;)]+$/, '');
+  const feeParts = [
+    charge ? `charge ETB ${charge.toFixed(2)}` : undefined,
+    vat ? `VAT ETB ${vat.toFixed(2)}` : undefined,
+    dr ? `DR ETB ${dr.toFixed(2)}` : undefined,
+  ].filter(Boolean).join(' + ');
+  return { amount, availableBalance, receipt, feeParts };
+}
+
+/**
  * Parse SMS body to extract transaction details
  */
 export function parseSMSBody(
@@ -257,7 +292,14 @@ export function parseSMSBody(
   }
 
   const telebirrPaid = /You have paid\s+ETB\s*([\d,]+\.?\d*)\s+to\s+([^.]+)\s+on\s+([^.]+)\./i.exec(text);
-  const telebirrReceived = /You have received\s+ETB\s*([\d,]+\.?\d*)\s+from\s+([^.]+)\s+on\s+([^.]+)\./i.exec(text);
+  // "You have received ETB 70.00 from Feben Mentesnot(2519****7823)  on
+  //  16/12/2026 06:53:21. Your transaction number is DLG0ML1F74. Your
+  //  current E-Money Account balance is ETB 451.38."
+  // The sender may be followed by a masked phone number in brackets — it
+  // goes to the note, not the name. Transaction number and balance are
+  // optional (older alerts carry neither).
+  const telebirrReceived =
+    /You have received\s+ETB\s*([\d,]+\.?\d*)\s+from\s+(.+?)\s*(?:\(([^)]*)\))?\s+on\s+(?=\d)([^.]+)\./i.exec(text);
 
   if (telebirrPaid) {
     const amount = Number(telebirrPaid[1].replace(/,/g, ''));
@@ -280,9 +322,28 @@ export function parseSMSBody(
   if (telebirrReceived) {
     const amount = Number(telebirrReceived[1].replace(/,/g, ''));
     const name = telebirrReceived[2].trim();
-    const dateTime = telebirrReceived[3].trim();
+    const phone = telebirrReceived[3]?.trim();
+    const dateTime = telebirrReceived[4].trim();
     const datePart = dateTime.split(' ')[0];
     const timePart = dateTime.split(' ').slice(1).join(' ');
+
+    const trxMatch = /Your transaction number is\s+([A-Z0-9]+)/i.exec(text);
+    const trx = trxMatch?.[1]?.trim();
+    const balanceMatch = /current(?:\s+E-Money Account)?\s+balance is\s+ETB\s*([\d,]+\.?\d*)/i.exec(text);
+    const availableBalance = balanceMatch
+      ? Number(balanceMatch[1].replace(/,/g, ''))
+      : undefined;
+
+    const note = [
+      trx ? `trx ${trx}` : undefined,
+      phone ? `from ${phone}` : undefined,
+      availableBalance !== undefined
+        ? `Available balance ETB ${availableBalance.toFixed(2)}`
+        : undefined,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
     return {
       date: normalizeDate(datePart, dateFormat) || fallbackDate,
       time: normalizeTime(timePart),
@@ -291,7 +352,58 @@ export function parseSMSBody(
       type: 'income',
       account: 'Telebirr',
       category: 'Income',
-      note: 'Parsed from SMS',
+      note: note || 'Parsed from SMS',
+      availableBalance,
+      externalRef: trx,
+    };
+  }
+
+  // Telebirr package purchase:
+  // "You have paid ETB 75.00 for package Voice Monthly for 228 +114 Min
+  //  night package bonus purchase made for 914262400 on 15/12/2026 18:09:17.
+  //  Your transaction number is DLF9LY1KWV. Your current balance is ETB 181.38."
+  // The package description (minus the leading "package") is the name; the
+  // number the package was bought for, the transaction number and the
+  // balance go to the note.
+  const telebirrPackagePaid =
+    /You have paid\s+ETB\s*([\d,]+\.?\d*)\s+for\s+(.+?)\s+purchase\s+made\s+for\s+(\d+)\s+on\s+([^.]+)\./i.exec(text);
+
+  if (telebirrPackagePaid) {
+    const amount = Number(telebirrPackagePaid[1].replace(/,/g, ''));
+    const name = telebirrPackagePaid[2].trim().replace(/^package\s+/i, '');
+    const purchasedFor = telebirrPackagePaid[3].trim();
+    const dateTime = telebirrPackagePaid[4].trim();
+    const datePart = dateTime.split(' ')[0];
+    const timePart = dateTime.split(' ').slice(1).join(' ');
+
+    const trxMatch = /Your transaction number is\s+([A-Z0-9]+)/i.exec(text);
+    const trx = trxMatch?.[1]?.trim();
+    const balanceMatch = /current(?:\s+E-Money Account)?\s+balance is\s+ETB\s*([\d,]+\.?\d*)/i.exec(text);
+    const availableBalance = balanceMatch
+      ? Number(balanceMatch[1].replace(/,/g, ''))
+      : undefined;
+
+    const note = [
+      `Purchase made for ${purchasedFor}`,
+      trx ? `trx ${trx}` : undefined,
+      availableBalance !== undefined
+        ? `Available balance ETB ${availableBalance.toFixed(2)}`
+        : undefined,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    return {
+      date: normalizeDate(datePart, dateFormat) || fallbackDate,
+      time: normalizeTime(timePart),
+      name,
+      amount,
+      type: 'expense',
+      account: 'Telebirr',
+      category: 'Uncategorized',
+      note,
+      availableBalance,
+      externalRef: trx,
     };
   }
 
@@ -424,30 +536,7 @@ export function parseSMSBody(
     const fromMask = cbeTransfer[2];
     const toMask = cbeTransfer[3];
     const recipient = (cbeTransfer[4] || '').trim();
-    const fee = (re: RegExp) => {
-      const m = re.exec(text);
-      return m ? Number(m[1].replace(/,/g, '')) : 0;
-    };
-    const charge = fee(/service\s+charge\s+of\s+ETB\s*([\d,]+\.?\d*)/i);
-    const vat = fee(/VAT\s*(?:\([^)]*\))?\s*of\s+ETB\s*([\d,]+\.?\d*)/i);
-    // "Disaster Recovery(5%) of 0.03" — the ETB unit is often missing here.
-    const dr = fee(/Disaster\s+Recovery\s*(?:\([^)]*\))?\s*of\s*(?:ETB\s*)?([\d,]+\.?\d*)/i);
-    const totalMatch = /with\s+total\s+of\s+ETB\s*([\d,]+\.?\d*)/i.exec(text);
-    const amount = totalMatch
-      ? Number(totalMatch[1].replace(/,/g, ''))
-      : Math.round((transferAmt + charge + vat + dr) * 100) / 100;
-    const balanceMatch = /current\s+balance\s+is\s+ETB\s*([\d,]+\.?\d*)/i.exec(text);
-    const availableBalance = balanceMatch
-      ? Number(balanceMatch[1].replace(/,/g, ''))
-      : undefined;
-    const receiptMatch = /mbreciept\.cbe\.com\.et\/([^\s]+)/i.exec(text);
-    // Strip sentence punctuation that may follow the URL in the SMS body.
-    const receipt = receiptMatch?.[1]?.replace(/[.,;)]+$/, '');
-    const feeParts = [
-      charge ? `charge ETB ${charge.toFixed(2)}` : undefined,
-      vat ? `VAT ETB ${vat.toFixed(2)}` : undefined,
-      dr ? `DR ETB ${dr.toFixed(2)}` : undefined,
-    ].filter(Boolean).join(' + ');
+    const { amount, availableBalance, receipt, feeParts } = parseCbeDetails(text, transferAmt);
     const note = [
       feeParts ? `Transfer ETB ${transferAmt.toFixed(2)} + ${feeParts}` : `Transfer ETB ${transferAmt.toFixed(2)}`,
       receipt ? `trx ${receipt}` : undefined,
@@ -470,6 +559,51 @@ export function parseSMSBody(
       type: 'expense',
       account: 'CBE',
       category: 'Uncategorized',
+      note,
+      availableBalance,
+      externalRef: receipt,
+    };
+  }
+
+  // CBE debit/credit alert (no counterparty in the body):
+  // "Dear Meron Solomon Tsegay A debit transaction of ETB 200.00 has occurred
+  //  on your account 1********7897. Service charge of ETB 10.00 and VAT(15%)
+  //  of ETB 1.50 and Disaster Recovery(5%) of 0.50 with total of ETB 212.00.
+  //  Your current balance is ETB 19,815.26. Thanks for Banking with CBE.
+  //  https://mbreciept.cbe.com.et/v2-…"
+  // Mirrors the BOA debit/credit rows: generic name, total amount, balance
+  // applied absolutely by the webhook.
+  const cbeTxn = cbeTextHint
+    ? /A\s+(debit|credit)\s+transaction\s+of\s+ETB\s*([\d,]+\.?\d*)\s+has\s+occurred\s+on\s+your\s+account\s+([*\d\w]+)/i.exec(text)
+    : null;
+
+  if (cbeTxn) {
+    const isDebit = cbeTxn[1].toLowerCase() === 'debit';
+    const principal = Number(cbeTxn[2].replace(/,/g, ''));
+    const accountMask = cbeTxn[3];
+    const { amount, availableBalance, receipt, feeParts } = parseCbeDetails(text, principal);
+
+    const note = [
+      feeParts
+        ? `Transaction ETB ${principal.toFixed(2)} + ${feeParts}`
+        : `Transaction ETB ${principal.toFixed(2)}`,
+      receipt ? `trx ${receipt}` : undefined,
+      `Account ${accountMask}`,
+      availableBalance !== undefined
+        ? `Available balance ETB ${availableBalance.toFixed(2)}`
+        : undefined,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    return {
+      date: fallbackDate,
+      time: '', // No time in the body — webhook falls back to payload time.
+      name: isDebit ? 'CBE debit' : 'CBE credit',
+      amount,
+      type: isDebit ? 'expense' : 'income',
+      account: 'CBE',
+      category: isDebit ? 'Uncategorized' : 'Income',
       note,
       availableBalance,
       externalRef: receipt,
