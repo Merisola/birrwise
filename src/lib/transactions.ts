@@ -10,6 +10,12 @@
  */
 import { prisma } from '@/lib/prisma';
 import { suggestCategory } from '@/lib/categorization';
+import {
+  applyBalanceDelta,
+  observedAt,
+  rowDelta,
+  transactionObservedAt,
+} from '@/lib/balance';
 import { Prisma } from '@prisma/client';
 
 export class TransactionInputError extends Error {}
@@ -63,7 +69,13 @@ async function resolveAccount(ref: {
   return null;
 }
 
-/** Apply (direction=1) or reverse (direction=-1) a transaction's balance effect. */
+/**
+ * Apply (direction=1) or reverse (direction=-1) a transaction's balance effect.
+ * A transaction observed at or before the account's newest balance snapshot is
+ * already included in that snapshot, so it does not move the balance (see
+ * src/lib/balance.ts). Edits and deletes of such rows therefore leave the
+ * account balance alone.
+ */
 async function reverseApplyBalance(
   tx: Prisma.TransactionClient,
   row: {
@@ -73,40 +85,19 @@ async function reverseApplyBalance(
     amount: number;
     transferDirection?: string | null;
   },
-  direction: 1 | -1
+  direction: 1 | -1,
+  at: Date
 ) {
-  const amt = row.amount * direction;
-  if (row.type === 'expense') {
-    await tx.account.update({
-      where: { id: row.accountId },
-      data: { balance: { increment: -amt } }, // expense subtracts on apply
-    });
-  } else if (row.type === 'income') {
-    await tx.account.update({
-      where: { id: row.accountId },
-      data: { balance: { increment: amt } },
-    });
-  } else if (row.type === 'transfer') {
-    // Two-row transfers (BOA out + Telebirr in) carry a direction and no
-    // toAccountId. Legacy/manual transfers have a destination and are outgoing.
-    const incoming = row.transferDirection === 'in' && !row.toAccountId;
-    if (incoming) {
-      await tx.account.update({
-        where: { id: row.accountId },
-        data: { balance: { increment: amt } }, // receiving account gains funds
-      });
-      return;
-    }
-    await tx.account.update({
-      where: { id: row.accountId },
-      data: { balance: { increment: -amt } }, // source loses funds
-    });
-    if (row.toAccountId) {
-      await tx.account.update({
-        where: { id: row.toAccountId },
-        data: { balance: { increment: amt } }, // destination gains funds
-      });
-    }
+  const sourceDelta = rowDelta(row) * direction;
+  await applyBalanceDelta(tx, row.accountId, sourceDelta, at);
+
+  // Legacy/manual transfers with a destination credit the receiving account.
+  if (
+    row.type === 'transfer' &&
+    row.toAccountId &&
+    !(row.transferDirection === 'in' && !row.toAccountId)
+  ) {
+    await applyBalanceDelta(tx, row.toAccountId, row.amount * direction, at);
   }
 }
 
@@ -195,8 +186,10 @@ export async function createTransactionRecord(input: CreateTransactionInput) {
     externalRef: externalRef || null,
   };
 
+  const at = observedAt(txDate.toISOString().slice(0, 10), createData.time);
+
   return prisma.$transaction(async (tx) => {
-    await reverseApplyBalance(tx, createData, 1);
+    await reverseApplyBalance(tx, createData, 1, at);
     return tx.transaction.create({ data: createData, include: includeRels });
   });
 }
@@ -299,6 +292,15 @@ export async function updateTransactionRecord(
       : {}),
   };
 
+  const newDateISO =
+    patch.date !== undefined && patch.date !== null
+      ? String(patch.date).slice(0, 10)
+      : existing.date.toISOString().slice(0, 10);
+  const newTime =
+    patch.time !== undefined ? patch.time || '12:00 PM' : existing.time;
+  const existingAt = transactionObservedAt(existing);
+  const newAt = observedAt(newDateISO, newTime);
+
   // Skip the reverse/apply round-trip entirely when nothing balance-relevant
   // changed (avoids floating-point dust on label/category-only edits).
   const balanceChanged =
@@ -306,7 +308,9 @@ export async function updateTransactionRecord(
     newType !== existing.type ||
     newSrcId !== existing.accountId ||
     newDstId !== existing.toAccountId ||
-    newTransferDirection !== existing.transferDirection;
+    newTransferDirection !== existing.transferDirection ||
+    newDateISO !== existing.date.toISOString().slice(0, 10) ||
+    newTime !== existing.time;
 
   return prisma.$transaction(async (tx) => {
     if (balanceChanged) {
@@ -320,7 +324,8 @@ export async function updateTransactionRecord(
           amount: existing.amount,
           transferDirection: existing.transferDirection,
         },
-        -1
+        -1,
+        existingAt
       );
       await reverseApplyBalance(
         tx,
@@ -331,7 +336,8 @@ export async function updateTransactionRecord(
           amount: newAmount,
           transferDirection: newTransferDirection,
         },
-        1
+        1,
+        newAt
       );
     }
     return tx.transaction.update({ where: { id }, data, include: includeRels });
@@ -354,7 +360,8 @@ export async function deleteTransactionRecord(id: string) {
         amount: existing.amount,
         transferDirection: existing.transferDirection,
       },
-      -1
+      -1,
+      transactionObservedAt(existing)
     );
     await tx.transaction.delete({ where: { id } });
   });

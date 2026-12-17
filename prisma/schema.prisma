@@ -18,6 +18,7 @@ model Account {
   updatedAt    DateTime      @updatedAt
   transactions Transaction[] @relation("AccountTransactions")
   transfersIn  Transaction[] @relation("TransferTo")
+  snapshots    BalanceSnapshot[] @relation("AccountSnapshots")
 }
 
 model Transaction {
@@ -39,6 +40,9 @@ model Transaction {
   // Bank/wallet transaction reference (e.g. BOA FT…, Telebirr DKO…) used for
   // idempotent ingestion and receipt lookups.
   externalRef String?  @unique
+  // Strongest available duplicate key: provider reference, else a hash of the
+  // normalised message plus its timestamp. Unique at the database level.
+  dedupeKey   String?  @unique
   // Links the two account-side rows of one transfer (BOA out + Telebirr in).
   transferGroupId   String?
   // 'in' | 'out' for transfer rows that have no toAccountId. Incoming rows
@@ -104,6 +108,81 @@ model Setting {
   key       String   @unique
   value     String
   updatedAt DateTime @updatedAt
+}
+
+// Durable receipt of webhook deliveries, independent of parser success.
+model SmsMessage {
+  id             String   @id @default(cuid())
+  deliveryKey    String   @unique
+  sender         String
+  message        String
+  timestamp      String
+  status         String   @default("received") // received | needs_review | created | duplicate | skipped | ignored
+  transactionId  String?
+  patternId      String?
+  processingNote String?
+  deliveryCount  Int      @default(1)
+  decidedAt      DateTime?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([status, createdAt])
+}
+
+// Balances stated by a bank/wallet SMS. A snapshot subsumes every transaction
+// observed at or before its time, so those transactions must not move the
+// balance again.
+model BalanceSnapshot {
+  id           String   @id @default(cuid())
+  accountId    String
+  account      Account  @relation("AccountSnapshots", fields: [accountId], references: [id], onDelete: Cascade)
+  balance      Float
+  observedAt   DateTime
+  smsMessageId String?  @unique
+  createdAt    DateTime @default(now())
+
+  @@index([accountId, observedAt])
+}
+
+// A message format the parser has been taught, or a built-in format with
+// user overrides. `spec` is JSON (see src/lib/smsPatterns.ts).
+model SmsPattern {
+  id             String   @id @default(cuid())
+  source         String // CBE | BOA | Telebirr
+  name           String
+  spec           String
+  status         String   @default("review") // review | auto | ignore
+  origin         String   @default("learned") // learned | builtin
+  builtinId      String?  @unique
+  version        Int      @default(1)
+  cleanApprovals Int      @default(0)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([source, status])
+}
+
+model SmsPatternVersion {
+  id        String   @id @default(cuid())
+  patternId String
+  version   Int
+  spec      String
+  createdAt DateTime @default(now())
+
+  @@index([patternId, version])
+}
+
+model SmsAudit {
+  id        String   @id @default(cuid())
+  messageId String?
+  patternId String?
+  action    String // received | auto_logged | approved | skipped | ignored | pattern_created | pattern_updated | pattern_trusted | pattern_demoted | pattern_deleted
+  actor     String // owner | system | webhook | import
+  detail    String?
+  createdAt DateTime @default(now())
+
+  @@index([messageId])
+  @@index([createdAt])
 }
 
 // Staged operations for the MCP endpoint (2-level confirmation).

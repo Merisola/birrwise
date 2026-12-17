@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { ingestSms } from '@/lib/smsIngest';
+import { receiveSms } from '@/lib/smsMessage';
 
 export const dynamic = 'force-dynamic';
 
@@ -10,9 +11,9 @@ const MAX_SENDER_LEN = 200;
  * Manual SMS recovery ("Add a missed SMS").
  *
  * Unlike the webhook (X-API-Key), this route is protected by the app session
- * cookie via middleware. It reuses the exact same parser, dedupe and account
- * resolution as the live webhook. `preview: true` returns the parsed result
- * without writing anything.
+ * cookie via middleware. Preview uses the built-in parser without writing
+ * anything; confirming goes through the same storage, filtering, format
+ * learning and review pipeline as the live webhook.
  */
 export async function POST(request: NextRequest) {
   let body: unknown;
@@ -44,40 +45,89 @@ export async function POST(request: NextRequest) {
     typeof timestamp === 'string' && timestamp.trim()
       ? timestamp.trim()
       : new Date().toISOString();
+  const payload = { sender: sender.trim(), message: message.trim(), timestamp: timestampStr };
 
-  const result = await ingestSms(
-    { sender: sender.trim(), message: message.trim(), timestamp: timestampStr },
-    {
-      preview: preview === true,
-      // Manual backfills only apply their delta — never roll the balance
-      // back to a historical value stated in an old SMS.
-      applyAbsoluteBalance: false,
-      source: 'manual',
+  if (preview === true) {
+    const result = await ingestSms(payload, { preview: true, source: 'manual' });
+    switch (result.status) {
+      case 'invalid_timestamp':
+        return NextResponse.json({ error: result.message }, { status: 400 });
+      case 'unparseable':
+        return NextResponse.json({ error: result.message }, { status: 422 });
+      case 'preview':
+        return NextResponse.json({ ok: true, preview: result.preview });
+      default:
+        return NextResponse.json({ error: 'Could not preview this SMS.' }, { status: 400 });
     }
-  );
+  }
 
+  const receipt = await receiveSms(payload, { source: 'manual', actor: 'owner' });
+  if (receipt.status === 'ignored') {
+    return NextResponse.json(
+      {
+        ok: true,
+        ignored: true,
+        message: 'Sender is not CBE, BOA or Telebirr; nothing was stored.',
+      },
+      { status: 200 }
+    );
+  }
+  if (receipt.status === 'already_received') {
+    return NextResponse.json(
+      {
+        ok: true,
+        duplicate: true,
+        messageId: receipt.messageId,
+        status: receipt.messageStatus,
+        message: 'This SMS was already received.',
+      },
+      { status: 200 }
+    );
+  }
+
+  const { result, messageId } = receipt;
   switch (result.status) {
-    case 'invalid_timestamp':
-      return NextResponse.json({ error: result.message }, { status: 400 });
-    case 'unparseable':
-      return NextResponse.json({ error: result.message }, { status: 422 });
-    case 'duplicate':
-      return NextResponse.json(
-        { ok: true, duplicate: true, message: 'This SMS is already in your ledger.' },
-        { status: 200 }
-      );
-    case 'preview':
-      return NextResponse.json({ ok: true, preview: result.preview });
     case 'created':
       return NextResponse.json(
         {
           ok: true,
+          messageId,
           created: result.transaction,
           balanceBefore: result.balanceBefore,
           balanceAfter: result.balanceAfter,
           ...(result.smsBalance !== undefined ? { smsBalance: result.smsBalance } : {}),
         },
         { status: 201 }
+      );
+    case 'duplicate':
+      return NextResponse.json(
+        { ok: true, messageId, duplicate: true, message: 'This SMS is already in your ledger.' },
+        { status: 200 }
+      );
+    case 'needs_review':
+      return NextResponse.json(
+        {
+          ok: true,
+          messageId,
+          queued: true,
+          status: 'needs_review',
+          message: result.message,
+          ...(result.patternId ? { patternId: result.patternId } : {}),
+        },
+        { status: 202 }
+      );
+    case 'ignored':
+      return NextResponse.json(
+        {
+          ok: true,
+          messageId,
+          status: 'ignored',
+          ignored: true,
+          ignoredByFormat: true,
+          message: result.message,
+          ...(result.patternId ? { patternId: result.patternId } : {}),
+        },
+        { status: 200 }
       );
   }
 }

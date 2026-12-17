@@ -10,6 +10,7 @@ import { SmsPasteCard } from '@/components/import-export/SmsPasteCard';
 import { ExportButtons } from '@/components/import-export/ExportButtons';
 import { parseImportFile, ImportRow, ImportError, ImportStats } from '@/lib/import';
 import { ReloadButton } from '@/components/layout/ReloadButton';
+import { emitDataRefresh } from '@/lib/refresh';
 
 export default function ImportExportPage() {
   const { transactions, refetch: refetchTransactions } = useTransactions({
@@ -91,15 +92,18 @@ export default function ImportExportPage() {
       const data = await res.json();
 
       handleClear();
-      setImportStatus(
-        `${data.imported} transactions imported, ${data.skippedDuplicates} duplicates skipped.`
-      );
-      showToast(`${data.imported} transactions imported.`);
+      const parts = [`${data.imported} transactions imported`];
+      if (data.queued) parts.push(`${data.queued} sent to review`);
+      if (data.ignored) parts.push(`${data.ignored} ignored`);
+      if (data.skippedDuplicates) parts.push(`${data.skippedDuplicates} duplicates skipped`);
+      setImportStatus(`${parts.join(', ')}.`);
+      showToast(parts.join(', ') + '.');
       if (data.unmatchedAccounts?.length) {
         showToast(`Unmatched accounts: ${data.unmatchedAccounts.join(', ')}`);
       }
       refetchTransactions();
       refetchAccounts();
+      emitDataRefresh();
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'Failed to import transactions');
     } finally {

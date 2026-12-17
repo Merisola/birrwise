@@ -45,6 +45,9 @@ interface UIContextType {
   drawerTransactionId: string | null;
   openDrawer: (id: string) => void;
   closeDrawer: () => void;
+  reviewMessageId: string | null;
+  openReview: (id: string) => void;
+  closeReview: () => void;
   toast: ToastState | null;
   showToast: (msg: string, actions?: ToastAction[]) => void;
   hideToast: () => void;
@@ -66,6 +69,7 @@ const UIContext = createContext<UIContextType | undefined>(undefined);
 const pathToPage: Record<string, PageName> = {
   '/': 'Overview',
   '/transactions': 'Transactions',
+  '/sms-log': 'SMS log',
   '/budgets': 'Budgets',
   '/wishlist': 'Wishlist',
   '/accounts': 'Accounts',
@@ -77,6 +81,7 @@ const pathToPage: Record<string, PageName> = {
 const pageToPath: Record<PageName, string> = {
   Overview: '/',
   Transactions: '/transactions',
+  'SMS log': '/sms-log',
   Budgets: '/budgets',
   Wishlist: '/wishlist',
   Accounts: '/accounts',
@@ -107,6 +112,7 @@ export function UIProvider({ children }: { children: ReactNode }) {
   const [drawerTransactionId, setDrawerTransactionId] = useState<string | null>(
     null
   );
+  const [reviewMessageId, setReviewMessageId] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [isMasked, setIsMasked] = useState(false);
 
@@ -177,6 +183,9 @@ export function UIProvider({ children }: { children: ReactNode }) {
     setDrawerTransactionId(null);
   };
 
+  const openReview = (id: string) => setReviewMessageId(id);
+  const closeReview = () => setReviewMessageId(null);
+
   const handleSetPage = (p: PageName) => {
     closeDrawer();
     setCurrentPage(p);
@@ -216,6 +225,8 @@ export function UIProvider({ children }: { children: ReactNode }) {
         closeDrawer();
         closeCashModal();
         setBudgetModalOpen(false);
+        // The SMS review modal handles Escape itself so it can dismiss ("Later")
+        // instead of being immediately reopened as the oldest pending message.
       }
       if (
         e.key === '/' &&
@@ -260,6 +271,9 @@ export function UIProvider({ children }: { children: ReactNode }) {
         drawerTransactionId,
         openDrawer,
         closeDrawer,
+        reviewMessageId,
+        openReview,
+        closeReview,
         toast,
         showToast,
         hideToast,

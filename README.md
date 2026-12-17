@@ -77,6 +77,80 @@ so pushes to `main` deploy automatically.
 The webhook is excluded from login auth and still requires `X-API-Key`. Never
 commit `.env` or production credentials.
 
+### SMS log, review inbox and learned formats
+
+Authenticated webhook deliveries from **CBE, BOA and Telebirr only** are stored
+before parsing. A message counts when its sender or its wording identifies the
+bank or wallet (`src/lib/smsSource.ts`). Any other message is discarded without
+being written, and the webhook answers `200 {"ignored": true}` so the phone
+does not retry it. Messages with an unknown format or invalid timestamp are
+retained as `needs_review` and return HTTP 202. A storage or processing failure
+returns HTTP 503 so MacroDroid can retry; configure retries and preserve the
+original sender, text and timestamp on each attempt. Exact retries are
+identified by all three values, not by similarity.
+
+Open **SMS log** in the sidebar to see every stored message and its outcome.
+Pending messages open in the review modal, where the fields can be corrected
+before approving, or you can **Skip** one message, **Skip messages like this**
+(creates an ignore format; matching messages are still logged as `ignored`), or
+teach the wording as a format. Auto-logged messages never pop up; **Later**
+dismisses the modal. The same screen lists saved formats and the audit history
+of message and format actions with actor and details.
+
+**Balance snapshots.** A bank SMS that states a balance stores a separate
+snapshot (account, balance, observed time). Only a snapshot strictly newer than
+every snapshot already recorded moves `Account.balance`, so an old SMS arriving
+late never overwrites a newer balance. A transaction at or before the newest
+snapshot is already reflected in that balance and does not move it again;
+edits and deletes of those pre-snapshot transactions likewise leave the balance
+alone. Matching rules live in `src/lib/balance.ts`.
+
+**Deduplication.** Provider reference first (case-insensitive, unique
+`Transaction.dedupeKey`, e.g. `ref:telebirr:dlg0ml1f74`), then the normalised
+message fingerprint, and finally a similarity warning only — a transaction with
+a different provider reference still logs, with a visible warning. Messages
+that look similar are never silently dropped.
+
+**Format learning and confidence.** Built-in verified formats log
+automatically. A newly learned format starts in review; a learned *expense*
+format auto-logs after 3 clean approvals, while learned *income* and *transfer*
+formats stay in review until you press **Trust this format**. Changing a format
+with Learn saves a new version and returns it to review; category edits stay on
+that transaction. There is no silent widening: accepting a similar message
+through an existing format is an explicit action that widens only the
+differing word run, keeps the stable format ID, and resets it to review. Fees
+are teachable roles (principal vs fee) and any fee is recorded as a separate
+expense row; transfers keep the fee as its own row too. Ambiguous messages
+(matching several saved formats) or invalid extractions go to review with the
+validation reason.
+
+**CSV import.** SMS Backup & Restore CSV rows keep their raw SMS and flow
+through the same storage/format/review pipeline on commit:
+unparseable bank wording becomes a review-inbox message, known formats log
+normally, duplicates are skipped, ignore formats apply, and personal messages
+are dropped. Plain finance CSV rows use the same snapshot-aware balance rules
+as the rest of the app.
+
+Because the wording check is needed to catch bank messages from a numeric
+sender, a personal text that contains a bank's name or website address will
+also be stored and shown in the SMS log. Messages rejected before validation,
+messages never forwarded by the phone, and deliveries during outages without a
+successful retry cannot be recovered by the server. SMS text may contain
+sensitive information, including OTPs, and is stored in the database; protect
+database access and backups accordingly.
+
+For automated tests, generate the SQLite client and push the SQLite schema to
+a **separate** database whose URL contains `birrwise-sms-test`, then run
+`npm run test:sms-storage` with that URL in `DATABASE_URL`. The script runs
+`tests/sms-storage.test.ts`, `tests/sms-ingest.test.ts`,
+`tests/sms-review.test.ts` and `tests/sms-import.test.ts` sequentially with the
+Node test runner (`tsx --test`). Coverage includes built-in formats,
+deduplication, fees and transfers, out-of-order snapshots, concurrent
+deliveries, learning/confidence, widen/trust/demote, skip/ignore formats,
+validation failures, SMS-backup CSV import and the audit history. These tests
+write data; never point them at an existing database. They run against SQLite
+locally; PostgreSQL-specific concurrency is not exercised by the suite.
+
 ## Missed SMS recovery
 
 If an alert never reached the webhook (phone offline, MacroDroid failure,

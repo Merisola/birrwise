@@ -12,6 +12,7 @@
     "build:local": "prisma generate --schema prisma/schema.sqlite.prisma && next build",
     "start": "next start",
     "lint": "next lint",
+    "test:sms-storage": "tsx --test --test-concurrency=1 tests/sms-storage.test.ts tests/sms-ingest.test.ts tests/sms-review.test.ts tests/sms-import.test.ts",
     "db:push": "prisma db push",
     "db:push:local": "prisma db push --schema prisma/schema.sqlite.prisma",
     "db:seed": "tsx prisma/seed.ts",

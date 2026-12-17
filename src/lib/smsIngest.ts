@@ -14,6 +14,12 @@ import {
   extractBoaReceiptRef,
   fetchBoaReceipt,
 } from '@/lib/boaReceipt';
+import {
+  applyBalanceDelta,
+  latestSnapshot,
+  observedAt,
+  recordBalanceSnapshot,
+} from '@/lib/balance';
 
 /**
  * Shared SMS ingestion used by the live webhook and the manual "Add a missed
@@ -27,17 +33,33 @@ export interface SmsIngestPayload {
   timestamp: string;
 }
 
+/**
+ * Fields chosen by the user in the review window. When present the built-in
+ * parser is skipped and these values are written instead.
+ */
+export interface SmsOverride {
+  name: string;
+  amount: number;
+  type: 'income' | 'expense' | 'transfer';
+  account?: string; // account short name
+  category?: string;
+  date?: string; // YYYY-MM-DD
+  time?: string; // HH:MM AM/PM
+  note?: string;
+  feeAmount?: number;
+  transferDirection?: 'in' | 'out';
+  externalRef?: string | null;
+}
+
 export interface SmsIngestOptions {
   /** Parse and return a preview without writing anything. */
   preview?: boolean;
-  /**
-   * Apply a balance stated by the SMS absolutely (live messages). Manual
-   * backfills pass false so an old SMS never rolls the balance back to a
-   * historical value.
-   */
-  applyAbsoluteBalance?: boolean;
   /** Appended to the transaction note. */
-  source?: 'webhook' | 'manual';
+  source?: 'webhook' | 'manual' | 'import' | 'review';
+  /** User-confirmed values from the review window. */
+  override?: SmsOverride;
+  /** The stored SMS message this transaction came from. */
+  smsMessageId?: string;
 }
 
 export interface SmsTransactionPreview {
@@ -61,10 +83,15 @@ export interface SmsPreviewResult extends SmsTransactionPreview {
   balanceAfter: number;
   /** Balance stated inside the SMS, when present. */
   smsBalance?: number;
-  /** True when the same transaction (fingerprint or semantic match) exists. */
+  /** True when this delivery matches an existing transaction by dedupe key. */
   duplicate: boolean;
+  /** Set when an existing row has the same shape but a different identity.
+   *  Similarity is a warning only — the transaction is still added. */
+  similarWarning?: string;
   /** Stated balance vs what the app will compute (only when they differ). */
   balanceMismatch?: { expected: number; stated: number };
+  /** Which built-in wording matched, e.g. 'telebirr.paid'. */
+  formatId?: string;
 }
 
 export type SmsIngestResult =
@@ -76,6 +103,8 @@ export type SmsIngestResult =
       balanceAfter: number;
       smsBalance?: number;
       feeTransactionId?: string;
+      formatId?: string;
+      similarWarning?: string;
     }
   | { status: 'duplicate' }
   | { status: 'invalid_timestamp'; message: string }
@@ -249,19 +278,21 @@ export async function ingestSms(
   payload: SmsIngestPayload,
   options: SmsIngestOptions = {}
 ): Promise<SmsIngestResult> {
-  const { preview = false, source = 'webhook' } = options;
-  const allowAbsoluteBalance = options.applyAbsoluteBalance !== false;
+  const { preview = false, source = 'webhook', override } = options;
 
   const parsedTime = parseSmsTimestamp(payload.timestamp);
-  if (!parsedTime) {
+  if (!parsedTime && !override) {
     return {
       status: 'invalid_timestamp',
       message: 'Unparseable "timestamp". Use ISO 8601 or DD/MM/YYYY h:mm AM/PM.',
     };
   }
+  const fallbackTime = parsedTime || { date: new Date().toISOString().slice(0, 10), time: '12:00 PM' };
 
-  let parsed = parseSMSBody(payload.message, payload.sender, parsedTime.date, 'DD/MM/YYYY');
-  if (!parsed) {
+  let parsed = override
+    ? null
+    : parseSMSBody(payload.message, payload.sender, fallbackTime.date, 'DD/MM/YYYY');
+  if (!parsed && !override) {
     return {
       status: 'unparseable',
       message: 'Could not parse the SMS message as a transaction.',
@@ -272,7 +303,7 @@ export async function ingestSms(
   // The SMS has no counterparty name; the receipt does. Enrichment is strictly
   // best-effort — any failure leaves the parser's generic BOA debit/credit row.
   let boaReceipt = null as Awaited<ReturnType<typeof fetchBoaReceipt>>;
-  if (parsed.account === 'BOA') {
+  if (!override && parsed && parsed.account === 'BOA') {
     const ref = parsed.externalRef || extractBoaReceiptRef(payload.message);
     if (ref) {
       boaReceipt = await fetchBoaReceipt(ref);
@@ -300,6 +331,26 @@ export async function ingestSms(
     }
   }
 
+  if (override) {
+    parsed = {
+      date: override.date || fallbackTime.date,
+      time: override.time,
+      name: override.name,
+      amount: override.amount,
+      type: override.type,
+      account: override.account,
+      category: override.category ?? 'Uncategorized',
+      note: override.note || 'Parsed from SMS',
+      feeAmount: override.feeAmount,
+      transferDirection: override.transferDirection,
+      externalRef: override.externalRef ?? undefined,
+      formatId: undefined,
+    };
+  }
+  if (!parsed) {
+    return { status: 'unparseable', message: 'Could not parse the SMS message as a transaction.' };
+  }
+
   // --- Account resolution ---
   //   1. guess from sender shortcode/name
   //   2. direct sender match against account short/name
@@ -317,14 +368,18 @@ export async function ingestSms(
   const resolve = (key: string | undefined) =>
     key ? accountMap.get(key.toLowerCase()) : undefined;
   const guessed = guessAccountFromAddress(payload.sender);
-  let account = resolve(guessed);
+  let account = resolve(override?.account);
+  const explicitAccount = Boolean(account);
   const isDefaultedCash = (a?: (typeof allAccounts)[number]) =>
     !!a && a.short.toLowerCase() === 'cash';
-  if (!account || isDefaultedCash(account)) {
-    account = resolve(payload.sender) || resolve(guessed.split(' ')[0]);
-  }
-  if ((!account || isDefaultedCash(account)) && parsed.account) {
-    account = resolve(parsed.account);
+  if (!explicitAccount) {
+    if (!account) account = resolve(guessed);
+    if (!account || isDefaultedCash(account)) {
+      account = resolve(payload.sender) || resolve(guessed.split(' ')[0]);
+    }
+    if ((!account || isDefaultedCash(account)) && parsed.account) {
+      account = resolve(parsed.account);
+    }
   }
   if (!account) {
     account = accountMap.get('cash') || allAccounts[0];
@@ -350,16 +405,22 @@ export async function ingestSms(
     category = 'Internal transfer';
   }
 
-  const dateISO = parsed.date || parsedTime.date;
+  const dateISO = parsed.date || fallbackTime.date;
   const dateObj = new Date(`${dateISO}T12:00:00Z`);
-  const timeStr = parsed.time || parsedTime.time;
+  const timeStr = parsed.time || fallbackTime.time;
   const amount = Math.abs(parsed.amount ?? 0);
   const feeAmount = Math.abs(parsed.feeAmount ?? 0);
   const name = parsed.name || 'SMS transaction';
   const transferDirection = parsed.transferDirection;
   const icon = type === 'income' ? '↗' : type === 'transfer' ? '⇄' : '📩';
   const sourceSuffix =
-    source === 'manual' ? 'Added manually from SMS' : 'Auto-ingested from SMS webhook';
+    source === 'manual'
+      ? 'Added manually from SMS'
+      : source === 'import'
+      ? 'Imported from SMS backup'
+      : source === 'review'
+      ? 'Confirmed from SMS review'
+      : 'Auto-ingested from SMS webhook';
 
   const parsedNote =
     parsed.note && parsed.note !== 'Parsed from SMS' ? parsed.note : '';
@@ -386,6 +447,15 @@ export async function ingestSms(
 
   let duplicate = Boolean(exactDuplicate);
 
+  // Dedupe key hierarchy, enforced by a unique column:
+  //   1. provider reference (survives wording changes between deliveries)
+  //   2. otherwise the normalised message text plus its timestamp
+  const normalizedText = payload.message.toLowerCase().replace(/\s+/g, ' ').trim();
+  const normalizedRef = parsed.externalRef?.trim().toLowerCase();
+  const dedupeKey = normalizedRef
+    ? `ref:${account.short.toLowerCase()}:${normalizedRef}`
+    : `msg:${createHash('sha256').update(normalizedText).digest('hex')}:${payload.timestamp}`;
+
   // Bank reference is the strongest cross-delivery key: it survives whitespace
   // changes and also catches SMSes whose body was already enriched differently.
   if (!duplicate && parsed.externalRef) {
@@ -396,19 +466,35 @@ export async function ingestSms(
     duplicate = Boolean(byRef);
   }
 
-  // Secondary semantic check for older transactions that predate fingerprints,
-  // or for a retry whose body whitespace changed.
   if (!duplicate) {
-    const semanticFingerprint = `${dateISO}|${timeStr}|${name.toLowerCase().trim()}|${amount.toFixed(2)}|${account.id.toLowerCase()}|${type}`;
-    const existing = await prisma.transaction.findMany({
-      where: { date: dateObj, time: timeStr, name, amount },
-      select: { date: true, time: true, name: true, amount: true, accountId: true, type: true },
+    const byKey = await prisma.transaction.findUnique({
+      where: { dedupeKey },
+      select: { id: true },
     });
-    duplicate = existing.some(
-      (t) =>
-        `${t.date.toISOString().slice(0, 10)}|${t.time}|${t.name.toLowerCase().trim()}|${t.amount.toFixed(2)}|${t.accountId.toLowerCase()}|${t.type}` ===
-        semanticFingerprint
-    );
+    duplicate = Boolean(byKey);
+  }
+
+  // Similarity warning only: two genuinely distinct transactions can share a
+  // date, time, name, amount, account and type (for example two identical
+  // payments with different provider references). Matching an existing row's
+  // shape never blocks ingestion; it is surfaced so the user can double-check.
+  let similarWarning: string | undefined;
+  if (!duplicate) {
+    const sameShape = await prisma.transaction.findFirst({
+      where: {
+        date: dateObj,
+        time: timeStr,
+        name,
+        amount,
+        accountId: account.id,
+        type,
+      },
+      select: { id: true },
+    });
+    if (sameShape) {
+      similarWarning =
+        'A transaction with the same date, time, name, amount, account and type already exists — check for a possible duplicate.';
+    }
   }
 
   // --- Linked two-row transfers ---
@@ -441,39 +527,29 @@ export async function ingestSms(
 
   // --- Balance math ---
   const isIncomingTransfer = type === 'transfer' && transferDirection === 'in';
+  // A fee is recorded as its own expense row for every type; make the balance
+  // effect match both rows (income/transfer-in are net of the fee).
   const delta =
-    type === 'income' || isIncomingTransfer
-      ? amount
-      : type === 'transfer'
-      ? -(amount + feeAmount)
-      : -amount;
+    type === 'income'
+      ? amount - feeAmount
+      : isIncomingTransfer
+      ? amount - feeAmount
+      : -(amount + feeAmount);
   const smsBalance = parsed.availableBalance;
+  const at = observedAt(dateISO, timeStr);
 
-  // Is this SMS the newest activity on the account? Only then does its stated
-  // balance describe the current balance. Older (backfilled) messages get
-  // their delta applied but never roll the balance back to a past value.
-  let isLatestForAccount = true;
-  let applyAbsolute = false;
-  if (smsBalance !== undefined) {
-    const latest = await prisma.transaction.findFirst({
-      where: { accountId: account.id },
-      orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
-      select: { date: true, time: true },
-    });
-    if (latest) {
-      const latestISO = latest.date.toISOString().slice(0, 10);
-      isLatestForAccount =
-        dateISO > latestISO ||
-        (dateISO === latestISO && timeToMinutes(timeStr) >= timeToMinutes(latest.time));
-    }
-    applyAbsolute = allowAbsoluteBalance && isLatestForAccount;
-  }
-
-  const expectedAfter = Math.round((account.balance + delta) * 100) / 100;
-  const balanceAfter =
-    applyAbsolute && smsBalance !== undefined
-      ? Math.round(smsBalance * 100) / 100
-      : expectedAfter;
+  // Snapshot rules (see src/lib/balance.ts):
+  //  - a balance stated by this SMS becomes a snapshot; it replaces the account
+  //    balance only when it is newer than every snapshot already recorded
+  //  - a transaction at or before the newest snapshot is already reflected in
+  //    that balance and must not move it again
+  const latest = await latestSnapshot(prisma, account.id);
+  const covered = !!latest && latest.observedAt.getTime() >= at.getTime();
+  const snapshotIsNewest =
+    smsBalance !== undefined && (!latest || latest.observedAt.getTime() < at.getTime());
+  const deltaApplies = !covered && smsBalance === undefined;
+  const expectedAfter = round(account.balance + (deltaApplies ? delta : 0));
+  const balanceAfter = snapshotIsNewest ? round(smsBalance!) : expectedAfter;
 
   const previewData: SmsPreviewResult = {
     date: dateISO,
@@ -488,15 +564,16 @@ export async function ingestSms(
     balanceBefore: account.balance,
     balanceAfter,
     duplicate,
+    ...(similarWarning ? { similarWarning } : {}),
     ...(feeAmount > 0 ? { feeAmount } : {}),
     ...(transferDirection ? { transferDirection } : {}),
     ...(transferGroupId ? { transferGroupId } : {}),
     ...(smsBalance !== undefined ? { smsBalance } : {}),
-    ...(smsBalance !== undefined &&
-    isLatestForAccount &&
-    Math.abs(expectedAfter - smsBalance) > 0.005
-      ? { balanceMismatch: { expected: expectedAfter, stated: smsBalance } }
+    ...(snapshotIsNewest &&
+    Math.abs(expectedAfter - smsBalance!) > 0.005
+      ? { balanceMismatch: { expected: expectedAfter, stated: smsBalance! } }
       : {}),
+    ...(parsed.formatId ? { formatId: parsed.formatId } : {}),
   };
 
   if (preview) {
@@ -529,30 +606,42 @@ export async function ingestSms(
         });
       }
 
-      await tx.account.update({
-        where: { id: account.id },
-        data:
-          applyAbsolute && smsBalance !== undefined
-            ? { balance: smsBalance }
-            : { balance: { increment: delta } },
-      });
+      // Balance: a stated balance becomes a snapshot (only a newer snapshot
+      // moves the account balance); otherwise apply the delta unless a
+      // snapshot at/after this observation already includes it.
+      if (smsBalance !== undefined) {
+        await recordBalanceSnapshot(tx, {
+          accountId: account.id,
+          balance: smsBalance,
+          observedAt: at,
+          smsMessageId: options.smsMessageId,
+        });
+      } else {
+        await applyBalanceDelta(tx, account.id, delta, at);
+      }
 
       let feeTransactionId: string | undefined;
-      if (type === 'transfer' && feeAmount > 0) {
+      if (feeAmount > 0) {
+        const isTransferFee = type === 'transfer';
         const fee = await tx.transaction.create({
           data: {
             date: dateObj,
             time: timeStr,
             accountId: account.id,
-            name: BOA_TELEBIRR_FEE_NAME,
+            name: isTransferFee ? BOA_TELEBIRR_FEE_NAME : 'SMS fee',
             category: 'Uncategorized',
             type: 'expense',
             amount: feeAmount,
             icon: '🧾',
             note: `${
-              boaReceipt ? boaFeeNote(boaReceipt, feeAmount) : 'BOA transfer fee'
+              boaReceipt
+                ? boaFeeNote(boaReceipt, feeAmount)
+                : isTransferFee
+                ? 'BOA transfer fee'
+                : 'Fee from SMS'
             } · ${sourceSuffix}`,
             fingerprint: `${fingerprint}:fee`,
+            dedupeKey: `${dedupeKey}:fee`,
             externalRef: parsed.externalRef ? `${parsed.externalRef}:fee` : null,
             transferGroupId: transferGroupId || null,
           },
@@ -573,6 +662,7 @@ export async function ingestSms(
           icon,
           note,
           fingerprint,
+          dedupeKey,
           externalRef: parsed.externalRef || null,
           transferGroupId: transferGroupId || null,
           transferDirection: transferDirection || null,
@@ -626,5 +716,7 @@ export async function ingestSms(
     ...(created.feeTransactionId
       ? { feeTransactionId: created.feeTransactionId }
       : {}),
+    ...(parsed.formatId ? { formatId: parsed.formatId } : {}),
+    ...(similarWarning ? { similarWarning } : {}),
   };
 }

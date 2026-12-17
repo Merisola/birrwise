@@ -105,10 +105,15 @@ export const ImportPreview: React.FC<ImportPreviewProps> = ({
           <tbody>
             {displayRows.map((row, i) => (
               <tr key={i}>
-                <td>{row.date}</td>
+                <td>{row.date || '—'}</td>
                 <td>{row.time}</td>
-                <td>{row.name}</td>
-                <td>{money(row.amount)}</td>
+                <td>
+                  {row.name}
+                  {row.rawSms && (
+                    <span className="sms-import-tag">SMS → review inbox</span>
+                  )}
+                </td>
+                <td>{row.rawSms && !row.amount ? '—' : money(row.amount)}</td>
                 <td>{row.account}</td>
                 <td>{row.category}</td>
                 <td><span className={`category-tag ${row.type}`}>{row.type}</span></td>

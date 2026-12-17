@@ -20,6 +20,12 @@ export const MobileNav: React.FC = () => {
       >
         <span>⇄</span>Activity
       </button>
+      <button
+        className={currentPage === 'SMS log' ? 'active' : ''}
+        onClick={() => setPage('SMS log')}
+      >
+        <span>▤</span>SMS log
+      </button>
       <button onClick={openCashModal}>
         <span>＋</span>Add cash
       </button>

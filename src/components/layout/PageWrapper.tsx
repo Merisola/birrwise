@@ -8,6 +8,7 @@ import { MobileNav } from './MobileNav';
 import { CashModal } from '@/components/ui/CashModal';
 import { BudgetModal } from '@/components/ui/BudgetModal';
 import { TransactionDrawer } from '@/components/ui/TransactionDrawer';
+import { SmsReviewModal } from '@/components/sms-log/SmsReviewModal';
 import { Toast } from '@/components/ui/Toast';
 import { useTransactions } from '@/hooks/useTransactions';
 import { useAccounts } from '@/hooks/useAccounts';
@@ -83,6 +84,7 @@ const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
         onCreateRule={createRuleFromTransaction}
         onSetLabel={setLabel}
       />
+      <SmsReviewModal />
       <Toast />
     </div>
   );

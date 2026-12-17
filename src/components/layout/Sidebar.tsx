@@ -16,6 +16,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ reviewCount = 0 }) => {
   const navItems: { page: PageName; icon: string; count?: number }[] = [
     { page: 'Overview', icon: '◫' },
     { page: 'Transactions', icon: '⇄', count: reviewCount },
+    { page: 'SMS log', icon: '▤' },
     { page: 'Budgets', icon: '▥' },
     { page: 'Wishlist', icon: '☆' },
     { page: 'Accounts', icon: '▣' },

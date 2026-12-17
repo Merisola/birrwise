@@ -93,9 +93,76 @@ export interface Settings {
 
 export type Period = 'today' | 'week' | 'month' | 'year' | 'all' | 'custom';
 
+/** The only senders whose SMS messages are stored. */
+export type SmsSource = 'CBE' | 'BOA' | 'Telebirr';
+
+export type SmsMessageStatus =
+  | 'received' // stored, processing not finished
+  | 'needs_review' // stored, waiting for approval in the review inbox
+  | 'created' // logged to the ledger (automatically or after review)
+  | 'duplicate' // matched a transaction already in the ledger
+  | 'skipped' // reviewed and dismissed without logging
+  | 'ignored'; // matched a format the user chose to skip
+
+export interface SmsPatternSummary {
+  id: string;
+  name: string;
+  version: number;
+  status: string;
+  origin: string;
+}
+
+export interface SmsLogEntry {
+  id: string;
+  sender: string;
+  message: string;
+  status: SmsMessageStatus;
+  /** How many times the phone delivered this same message. */
+  deliveryCount: number;
+  /** When the server received it (ISO). */
+  receivedAt: string;
+  processingNote?: string | null;
+  decidedAt?: string | null;
+  source: SmsSource;
+  pattern?: SmsPatternSummary | null;
+  /** Present only when the message was logged to the ledger. */
+  transaction: {
+    id: string;
+    name: string;
+    type: TransactionType;
+    amount: number;
+    category: string;
+    transferDirection?: 'in' | 'out' | null;
+  } | null;
+}
+
+export interface SmsPattern {
+  id: string;
+  source: string;
+  name: string;
+  status: 'review' | 'auto' | 'ignore';
+  origin: 'learned' | 'builtin';
+  builtinId: string | null;
+  version: number;
+  cleanApprovals: number;
+  spec: {
+    template: string;
+    roles: Record<string, string>;
+    type: TransactionType;
+    account: string;
+    category: string;
+    name: string;
+    transferDirection?: 'in' | 'out';
+    builtinId?: string;
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type PageName =
   | 'Overview'
   | 'Transactions'
+  | 'SMS log'
   | 'Budgets'
   | 'Wishlist'
   | 'Accounts'

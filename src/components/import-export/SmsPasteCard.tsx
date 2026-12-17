@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { money } from '@/lib/utils';
+import { useUIState } from '@/context/UIContext';
 
 interface SmsPreview {
   date: string;
@@ -17,6 +18,7 @@ interface SmsPreview {
   balanceAfter: number;
   smsBalance?: number;
   duplicate: boolean;
+  similarWarning?: string;
   balanceMismatch?: { expected: number; stated: number };
   feeAmount?: number;
   transferDirection?: 'in' | 'out';
@@ -29,16 +31,26 @@ interface SmsPasteCardProps {
 
 /**
  * Recover an SMS that never reached the webhook (phone offline, forwarding
- * failure, macro disabled). Uses the same server-side parser as the webhook,
- * so fees, balances and deduplication behave identically.
+ * failure, macro disabled). Confirming goes through the same server pipeline
+ * as the webhook: built-in formats log, recognised new formats go to the
+ * review inbox, and unreadable messages can be sent to review as well.
  */
 export const SmsPasteCard: React.FC<SmsPasteCardProps> = ({ onIngested }) => {
+  const { openReview } = useUIState();
   const [sender, setSender] = useState('Telebirr');
   const [message, setMessage] = useState('');
   const [preview, setPreview] = useState<SmsPreview | null>(null);
+  const [canQueue, setCanQueue] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const resetResult = () => {
+    setPreview(null);
+    setCanQueue(false);
+    setError('');
+    setStatus('');
+  };
 
   const submit = async (isPreview: boolean) => {
     if (!message.trim()) {
@@ -57,25 +69,59 @@ export const SmsPasteCard: React.FC<SmsPasteCardProps> = ({ onIngested }) => {
       const data = await res.json();
 
       if (!res.ok) {
+        if (isPreview && (res.status === 422 || res.status === 400)) {
+          setCanQueue(true);
+        }
         throw new Error(data.error || 'Failed to read this SMS');
+      }
+
+      if (data.ignored) {
+        setPreview(null);
+        setCanQueue(false);
+        setMessage('');
+        setStatus(
+          data.ignoredByFormat
+            ? 'This wording matches a format you chose to ignore; it was logged as ignored.'
+            : data.message || 'Sender is not CBE, BOA or Telebirr; nothing was stored.'
+        );
+        onIngested();
+        return;
       }
 
       if (data.duplicate) {
         setPreview(null);
-        setStatus('This SMS is already in your ledger — duplicate skipped.');
+        setCanQueue(false);
+        setStatus(
+          data.message || 'This SMS is already in your ledger — duplicate skipped.'
+        );
+        return;
+      }
+
+      if (data.queued && data.messageId) {
+        setPreview(null);
+        setCanQueue(false);
+        setMessage('');
+        setStatus('Sent to the review inbox.');
+        openReview(data.messageId);
         return;
       }
 
       if (isPreview) {
         setPreview(data.preview as SmsPreview);
+        setCanQueue(false);
       } else {
         const created = data.created;
         setPreview(null);
+        setCanQueue(false);
         setMessage('');
-        setStatus(
-          `Added ${money(created.amount)} to ${created.account.short} on ${created.date}.`
-        );
-        onIngested();
+        if (created) {
+          setStatus(
+            `Added ${money(created.amount)} to ${created.account.short} on ${created.date}.`
+          );
+          onIngested();
+        } else {
+          setStatus('Done.');
+        }
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to read this SMS');
@@ -90,8 +136,9 @@ export const SmsPasteCard: React.FC<SmsPasteCardProps> = ({ onIngested }) => {
       <p className="help">
         Paste an SMS that never reached the webhook (connection outage, phone
         off, forwarding failure). The same parser runs — dates, service fees,
-        VAT and the stated balance are read from the message. Pasting the same
-        SMS twice is safe.
+        VAT and the stated balance are read from the message. Unrecognised bank
+        messages can still be sent to the review inbox. Pasting the same SMS
+        twice is safe.
       </p>
 
       <div className="field">
@@ -112,9 +159,7 @@ export const SmsPasteCard: React.FC<SmsPasteCardProps> = ({ onIngested }) => {
           value={message}
           onChange={(e) => {
             setMessage(e.target.value);
-            setPreview(null);
-            setError('');
-            setStatus('');
+            resetResult();
           }}
           placeholder="Paste the full SMS here…"
           style={{ resize: 'vertical', fontFamily: 'inherit' }}
@@ -140,15 +185,23 @@ export const SmsPasteCard: React.FC<SmsPasteCardProps> = ({ onIngested }) => {
             {busy ? 'Adding…' : 'Add transaction'}
           </button>
         )}
+        {canQueue && !preview && (
+          <button
+            type="button"
+            className="primary-btn"
+            onClick={() => submit(false)}
+            disabled={busy || !message.trim()}
+          >
+            {busy ? 'Sending…' : 'Send to review'}
+          </button>
+        )}
         {(message || preview) && (
           <button
             type="button"
             className="secondary-btn"
             onClick={() => {
               setMessage('');
-              setPreview(null);
-              setError('');
-              setStatus('');
+              resetResult();
             }}
             disabled={busy}
           >
@@ -214,6 +267,11 @@ export const SmsPasteCard: React.FC<SmsPasteCardProps> = ({ onIngested }) => {
                   </div>
                 )}
             </>
+          )}
+          {preview.similarWarning && !preview.duplicate && (
+            <div style={{ marginTop: '8px', color: 'var(--amber)', fontSize: '10px', lineHeight: 1.5 }}>
+              {preview.similarWarning}
+            </div>
           )}
           {preview.duplicate ? (
             <div style={{ marginTop: '8px', color: 'var(--amber)', fontSize: '11px' }}>

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { timingSafeEqual } from 'node:crypto';
-import { ingestSms } from '@/lib/smsIngest';
+import { receiveSms, SmsReceipt } from '@/lib/smsMessage';
 
 export const dynamic = 'force-dynamic';
 
@@ -86,7 +86,7 @@ function validatePayload(body: unknown): { payload?: SmsWebhookPayload; error?: 
       ? String(Math.trunc(timestamp))
       : String(timestamp).trim();
 
-  return { payload: { sender: sender.trim(), message: message.trim(), timestamp: timestampStr } };
+  return { payload: { sender, message, timestamp: timestampStr } };
 }
 
 export async function POST(request: NextRequest) {
@@ -165,19 +165,55 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: payloadError }, { status: 400 });
   }
 
-  const result = await ingestSms(payload, {
-    applyAbsoluteBalance: true,
-    source: 'webhook',
-  });
+  let receipt: SmsReceipt;
+  try {
+    receipt = await receiveSms(payload);
+  } catch (error) {
+    console.error('SMS storage or processing failed:', error);
+    return NextResponse.json({ error: 'SMS could not be processed; retry this delivery.' }, { status: 503 });
+  }
+
+  // Acknowledged so the phone does not keep retrying a message we chose not to keep.
+  if (receipt.status === 'ignored') {
+    return NextResponse.json(
+      { ok: true, ignored: true, message: 'Sender is not CBE, BOA or Telebirr; nothing was stored.' },
+      { status: 200 }
+    );
+  }
+
+  if (receipt.status === 'already_received') {
+    return NextResponse.json({ ok: true, messageId: receipt.messageId, status: receipt.messageStatus, duplicate: true });
+  }
+  const { result, messageId } = receipt;
 
   switch (result.status) {
-    case 'invalid_timestamp':
-      return NextResponse.json({ error: result.message }, { status: 400 });
-    case 'unparseable':
-      return NextResponse.json({ error: result.message }, { status: 422 });
+    case 'needs_review':
+      return NextResponse.json(
+        {
+          ok: true,
+          messageId,
+          status: 'needs_review',
+          message: result.message,
+          ...(result.patternId ? { patternId: result.patternId } : {}),
+        },
+        { status: 202 }
+      );
+    case 'ignored':
+      return NextResponse.json(
+        {
+          ok: true,
+          messageId,
+          status: 'ignored',
+          ignored: true,
+          ignoredByFormat: true,
+          message: result.message,
+          ...(result.patternId ? { patternId: result.patternId } : {}),
+        },
+        { status: 200 }
+      );
     case 'duplicate':
       return NextResponse.json(
-        { ok: true, duplicate: true, message: 'Matching transaction already exists; not duplicated.' },
+        { ok: true, messageId, duplicate: true, message: 'Matching transaction already exists; not duplicated.' },
         { status: 200 }
       );
     case 'created': {
@@ -185,6 +221,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           ok: true,
+          messageId,
           transactionId: t.id,
           date: t.date,
           time: t.time,

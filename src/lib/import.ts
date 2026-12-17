@@ -1,6 +1,7 @@
 import { ParsedCSVRow, parseCSVLine } from './csv';
 import { TransactionType, Account } from '@/types';
 import { suggestCategory } from './categorization';
+import { detectSmsSource } from './smsSource';
 
 /**
  * Supported import file types
@@ -25,6 +26,8 @@ export interface ImportRow {
   transferGroupId?: string;  // links the two account-side rows of one transfer
   feeAmount?: number;     // bank fee split from a transfer principal
   externalRef?: string;   // bank/wallet transaction reference
+  formatId?: string;      // which built-in SMS wording matched (e.g. 'telebirr.paid')
+  rawSms?: { sender: string; message: string; timestamp: string }; // SMS backup rows
 }
 
 export interface ImportPreviewResult {
@@ -275,6 +278,7 @@ export function parseSMSBody(
       .join(' · ');
 
     return {
+      formatId: 'telebirr.bank_pull',
       date: date || fallbackDate,
       time,
       // Own-account movement — show which bank the money came from.
@@ -308,6 +312,7 @@ export function parseSMSBody(
     const datePart = dateTime.split(' ')[0];
     const timePart = dateTime.split(' ').slice(1).join(' ');
     return {
+      formatId: 'telebirr.paid',
       date: normalizeDate(datePart, dateFormat) || fallbackDate,
       time: normalizeTime(timePart),
       name,
@@ -345,6 +350,7 @@ export function parseSMSBody(
       .join(' · ');
 
     return {
+      formatId: 'telebirr.received',
       date: normalizeDate(datePart, dateFormat) || fallbackDate,
       time: normalizeTime(timePart),
       name,
@@ -394,6 +400,7 @@ export function parseSMSBody(
       .join(' · ');
 
     return {
+      formatId: 'telebirr.package',
       date: normalizeDate(datePart, dateFormat) || fallbackDate,
       time: normalizeTime(timePart),
       name,
@@ -456,6 +463,7 @@ export function parseSMSBody(
       .join(' · ');
 
     return {
+      formatId: 'telebirr.transferred',
       date: normalizeDate(datePart, dateFormat) || fallbackDate,
       time: normalizeTime(timePart),
       name,
@@ -500,6 +508,7 @@ export function parseSMSBody(
       .join(' · ');
 
     return {
+      formatId: isDebit ? 'boa.debit' : 'boa.credit',
       date: fallbackDate,
       // Empty string means "no time in the body" — the webhook falls back to
       // the payload timestamp's time.
@@ -550,6 +559,7 @@ export function parseSMSBody(
       .join(' · ');
 
     return {
+      formatId: 'cbe.transfer',
       date: fallbackDate,
       time: '', // No time in the body — webhook falls back to payload time.
       name: recipient || 'CBE transfer',
@@ -597,6 +607,7 @@ export function parseSMSBody(
       .join(' · ');
 
     return {
+      formatId: isDebit ? 'cbe.debit' : 'cbe.credit',
       date: fallbackDate,
       time: '', // No time in the body — webhook falls back to payload time.
       name: isDebit ? 'CBE debit' : 'CBE credit',
@@ -621,6 +632,7 @@ export function parseSMSBody(
     const datePart = dateTime.split(' ')[0];
     const timePart = dateTime.split(' ').slice(1).join(' ');
     return {
+      formatId: 'generic.debit',
       date: normalizeDate(datePart, dateFormat) || fallbackDate,
       time: normalizeTime(timePart),
       name,
@@ -639,6 +651,7 @@ export function parseSMSBody(
     const datePart = dateTime.split(' ')[0];
     const timePart = dateTime.split(' ').slice(1).join(' ');
     return {
+      formatId: 'generic.credit',
       date: normalizeDate(datePart, dateFormat) || fallbackDate,
       time: normalizeTime(timePart),
       name,
@@ -746,7 +759,25 @@ function parseSMSBackupRow(
   const readableDate = get('readable_date') || get('date') || '';
 
   const parsed = parseSMSBody(body, address, readableDate, dateFormat);
-  if (!parsed) return null;
+  if (!parsed) {
+    // Keep unrecognised bank messages in the import so they still flow through
+    // SMS storage and land in the review inbox. Personal messages are dropped.
+    const source = detectSmsSource(address, body);
+    if (!source || !body.trim()) return null;
+    return {
+      date: '',
+      time: '12:00 PM',
+      name: body.trim().slice(0, 80),
+      amount: 0,
+      type: 'expense',
+      account: source,
+      category: 'Uncategorized',
+      note: 'SMS backup message awaiting review',
+      source: 'sms-backup',
+      rowNumber: rowNum,
+      rawSms: { sender: address, message: body, timestamp: readableDate },
+    };
+  }
 
   let category = parsed.category || 'Uncategorized';
   if (category === 'Uncategorized' && parsed.type === 'expense') {
@@ -764,6 +795,8 @@ function parseSMSBackupRow(
     note: parsed.note || 'Parsed from SMS',
     source: 'sms-backup',
     rowNumber: rowNum,
+    formatId: parsed.formatId,
+    rawSms: { sender: address, message: body, timestamp: readableDate },
   };
 }
 
@@ -837,14 +870,17 @@ export function parseImportFile(
       continue;
     }
 
-    // Check for duplicates
-    const fingerprint = `${row.date}|${row.time}|${row.name.toLowerCase().trim()}|${row.amount.toFixed(2)}|${row.account.toLowerCase()}|${row.type}`;
-    if (existingFingerprints.has(fingerprint) || batchFingerprints.has(fingerprint)) {
-      duplicates.push(row);
-      continue;
+    // Raw SMS rows are deduplicated by the shared SMS pipeline (provider
+    // reference / message fingerprint) when committed, so every message also
+    // gets its SMS log entry. CSV rows keep the preview duplicate check.
+    if (!row.rawSms) {
+      const fingerprint = `${row.date}|${row.time}|${row.name.toLowerCase().trim()}|${row.amount.toFixed(2)}|${row.account.toLowerCase()}|${row.type}`;
+      if (existingFingerprints.has(fingerprint) || batchFingerprints.has(fingerprint)) {
+        duplicates.push(row);
+        continue;
+      }
+      batchFingerprints.add(fingerprint);
     }
-
-    batchFingerprints.add(fingerprint);
     rows.push(row);
   }
 
